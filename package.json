@@ -1,0 +1,20 @@
+{
+  "name": "whatsapp-document-bot",
+  "version": "1.0.0",
+  "description": "WhatsApp Document Processing Bot",
+  "scripts": {
+    "deploy": "serverless deploy",
+    "deploy:dev": "serverless deploy --stage dev",
+    "deploy:prod": "serverless deploy --stage prod",
+    "remove": "serverless remove",
+    "logs": "serverless logs -f webhookHandler -t",
+    "test": "pytest tests/ -v"
+  },
+  "devDependencies": {
+    "serverless": "^3.34.0",
+    "serverless-python-requirements": "^6.0.0",
+    "serverless-plugin-warmup": "^8.2.1"
+  },
+  "author": "Serhii Khorolskyi",
+  "license": "UNLICENSED"
+}

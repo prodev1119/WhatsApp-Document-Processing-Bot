@@ -1,0 +1,142 @@
+service: whatsapp-document-bot
+
+provider:
+  name: aws
+  runtime: python3.9
+  stage: ${opt:stage, 'dev'}
+  region: ${opt:region, 'us-east-1'}
+  environment:
+    STAGE: ${self:provider.stage}
+    REGION: ${self:provider.region}
+    RECEIPTS_TABLE: ${self:service}-receipts-${self:provider.stage}
+    USERS_TABLE: ${self:service}-users-${self:provider.stage}
+    SESSIONS_TABLE: ${self:service}-sessions-${self:provider.stage}
+    RECEIPTS_BUCKET: ${self:service}-receipts-${self:provider.stage}
+    REPORTS_BUCKET: ${self:service}-reports-${self:provider.stage}
+    DATABASE_URL: ${ssm:/whatsapp-bot/${self:provider.stage}/database-url}
+    WHATSAPP_TOKEN: ${ssm:/whatsapp-bot/${self:provider.stage}/whatsapp-token}
+    WHATSAPP_VERIFY_TOKEN: ${ssm:/whatsapp-bot/${self:provider.stage}/whatsapp-verify-token}
+    GOOGLE_VISION_API_KEY: ${ssm:/whatsapp-bot/${self:provider.stage}/google-vision-api-key}
+    OPENAI_API_KEY: ${ssm:/whatsapp-bot/${self:provider.stage}/openai-api-key}
+
+  iamRoleStatements:
+    - Effect: Allow
+      Action:
+        - s3:GetObject
+        - s3:PutObject
+        - s3:DeleteObject
+      Resource:
+        - arn:aws:s3:::${self:provider.environment.RECEIPTS_BUCKET}/*
+        - arn:aws:s3:::${self:provider.environment.REPORTS_BUCKET}/*
+    - Effect: Allow
+      Action:
+        - ssm:GetParameter
+        - ssm:GetParameters
+      Resource:
+        - arn:aws:ssm:${self:provider.region}:*:parameter/whatsapp-bot/${self:provider.stage}/*
+    - Effect: Allow
+      Action:
+        - logs:CreateLogGroup
+        - logs:CreateLogStream
+        - logs:PutLogEvents
+      Resource: "*"
+
+functions:
+  webhookHandler:
+    handler: src/lambdas/webhook_handler.handler
+    timeout: 30
+    memorySize: 512
+    events:
+      - http:
+          path: webhook
+          method: post
+          cors: true
+      - http:
+          path: webhook
+          method: get
+          cors: true
+
+  processDocument:
+    handler: src/lambdas/document_processor.handler
+    timeout: 120
+    memorySize: 1024
+    reservedConcurrency: 10
+
+  generateReport:
+    handler: src/lambdas/report_generator.handler
+    timeout: 60
+    memorySize: 512
+    reservedConcurrency: 5
+
+  cleanupExpiredFiles:
+    handler: src/lambdas/cleanup_handler.handler
+    timeout: 300
+    events:
+      - schedule: rate(1 day)
+
+  resetMonthlyLimits:
+    handler: src/lambdas/monthly_reset.handler
+    timeout: 60
+    events:
+      - schedule: cron(0 0 1 * ? *) # Run at midnight on the 1st of each month
+
+resources:
+  Resources:
+    ReceiptsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:provider.environment.RECEIPTS_BUCKET}
+        LifecycleConfiguration:
+          Rules:
+            - Id: DeleteOldReceipts
+              Status: Enabled
+              ExpirationInDays: 90
+        CorsConfiguration:
+          CorsRules:
+            - AllowedOrigins:
+                - "*"
+              AllowedHeaders:
+                - "*"
+              AllowedMethods:
+                - GET
+                - PUT
+                - POST
+                - DELETE
+                - HEAD
+              MaxAge: 3000
+
+    ReportsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:provider.environment.REPORTS_BUCKET}
+        LifecycleConfiguration:
+          Rules:
+            - Id: DeleteExpiredReports
+              Status: Enabled
+              ExpirationInDays: 7
+
+    ApiGatewayRestApi:
+      Type: AWS::ApiGateway::RestApi
+      Properties:
+        Name: ${self:service}-${self:provider.stage}
+
+plugins:
+  - serverless-python-requirements
+  - serverless-plugin-warmup
+
+custom:
+  pythonRequirements:
+    dockerizePip: true
+    layer: true
+  warmup:
+    default:
+      enabled: true
+      folderName: '_warmup'
+      cleanFolder: false
+      memorySize: 128
+      name: ${self:service}-${self:provider.stage}-warmup
+      events:
+        - schedule: 'rate(5 minutes)'
+      timeout: 20
+      prewarm: true
+      concurrency: 1
