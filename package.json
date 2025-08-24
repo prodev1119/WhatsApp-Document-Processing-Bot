@@ -1,20 +1,32 @@
 {
   "name": "whatsapp-document-bot",
-  "version": "1.0.0",
-  "description": "WhatsApp Document Processing Bot",
+  "version": "2.0.0",
+  "description": "Serverless WhatsApp bot for processing receipt images with DynamoDB",
   "scripts": {
     "deploy": "serverless deploy",
     "deploy:dev": "serverless deploy --stage dev",
     "deploy:prod": "serverless deploy --stage prod",
     "remove": "serverless remove",
     "logs": "serverless logs -f webhookHandler -t",
-    "test": "pytest tests/ -v"
+    "test": "pytest tests/ -v",
+    "format": "black src/ tests/",
+    "lint": "flake8 src/ tests/",
+    "init-categories": "python -c 'from src.utils.dynamodb import initialize_categories; initialize_categories()'"
   },
+  "keywords": [
+    "whatsapp",
+    "receipts",
+    "ocr",
+    "excel",
+    "serverless",
+    "dynamodb",
+    "lambda",
+    "aws"
+  ],
   "devDependencies": {
-    "serverless": "^3.34.0",
-    "serverless-python-requirements": "^6.0.0",
-    "serverless-plugin-warmup": "^8.2.1"
+    "serverless": "^3.38.0",
+    "serverless-python-requirements": "^6.0.0"
   },
   "author": "Serhii Khorolskyi",
-  "license": "UNLICENSED"
+  "license": "MIT"
 }

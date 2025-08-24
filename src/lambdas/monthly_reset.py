@@ -1,13 +1,13 @@
 """
 Monthly Reset Lambda Function
-Resets user monthly receipt counts
+Resets user monthly receipt counts using DynamoDB
 """
 
 import os
 import logging
 from datetime import datetime
 
-from ..utils.database import get_db_connection
+from ..utils.dynamodb import reset_all_users_monthly_count, log_processing_history
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -16,85 +16,49 @@ logger.setLevel(logging.INFO)
 def handler(event, context):
     """
     Main Lambda handler for monthly reset
-    Runs on the 1st of each month at midnight
+    Runs on the 1st of each month at midnight UTC
     """
     try:
+        logger.info("Starting monthly reset process")
+        
         # Reset all users' monthly receipt counts
-        reset_count = reset_monthly_counts()
+        success = reset_all_users_monthly_count()
         
-        # Log the reset
-        log_monthly_reset(reset_count)
-        
-        return {
-            'statusCode': 200,
-            'body': f'Successfully reset {reset_count} users monthly counts'
-        }
+        if success:
+            # Log the reset action
+            log_processing_history(
+                receipt_id='system',
+                user_id='system',
+                action='monthly_reset',
+                details={
+                    'reset_date': datetime.utcnow().isoformat(),
+                    'month': datetime.utcnow().strftime('%Y-%m')
+                }
+            )
+            
+            logger.info("Monthly reset completed successfully")
+            return {
+                'statusCode': 200,
+                'body': 'Monthly reset completed successfully'
+            }
+        else:
+            raise Exception("Monthly reset failed")
         
     except Exception as e:
         logger.error(f"Error in monthly reset: {str(e)}", exc_info=True)
+        
+        # Log the error
+        try:
+            log_processing_history(
+                receipt_id='system',
+                user_id='system',
+                action='monthly_reset_error',
+                error_message=str(e)
+            )
+        except:
+            pass
+        
         return {
             'statusCode': 500,
             'body': f'Monthly reset failed: {str(e)}'
         }
-
-
-def reset_monthly_counts():
-    """Reset monthly receipt counts for all users"""
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # Reset counts for all active users
-        cursor.execute("""
-            UPDATE users 
-            SET receipts_used_this_month = 0 
-            WHERE is_active = true
-            RETURNING id
-        """)
-        
-        reset_users = cursor.fetchall()
-        reset_count = len(reset_users)
-        
-        # Log the reset in processing history
-        for user_id, in reset_users:
-            cursor.execute("""
-                INSERT INTO processing_history (user_id, action, details)
-                VALUES (%s, 'monthly_reset', %s)
-            """, (
-                user_id,
-                {'month': datetime.now().strftime('%Y-%m')}
-            ))
-        
-        conn.commit()
-        
-        logger.info(f"Reset monthly counts for {reset_count} users")
-        return reset_count
-
-
-def log_monthly_reset(reset_count):
-    """Log monthly reset statistics"""
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # Get previous month statistics
-        cursor.execute("""
-            SELECT 
-                COUNT(DISTINCT user_id) as active_users,
-                COUNT(*) as total_receipts,
-                SUM(total_amount) as total_amount,
-                AVG(total_amount) as avg_amount
-            FROM receipts
-            WHERE EXTRACT(YEAR FROM receipt_date) = EXTRACT(YEAR FROM CURRENT_DATE - INTERVAL '1 month')
-              AND EXTRACT(MONTH FROM receipt_date) = EXTRACT(MONTH FROM CURRENT_DATE - INTERVAL '1 month')
-              AND is_duplicate = false
-        """)
-        
-        stats = cursor.fetchone()
-        
-        logger.info(f"""
-        Monthly Reset Statistics:
-        - Users reset: {reset_count}
-        - Previous month active users: {stats[0]}
-        - Previous month receipts: {stats[1]}
-        - Previous month total: ${stats[2]:.2f if stats[2] else 0}
-        - Previous month average: ${stats[3]:.2f if stats[3] else 0}
-        """)

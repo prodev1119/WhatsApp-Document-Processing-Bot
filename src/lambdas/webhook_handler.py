@@ -1,6 +1,7 @@
 """
 WhatsApp Webhook Handler Lambda Function
 Handles incoming WhatsApp messages and manages conversation flow
+Updated to use DynamoDB instead of PostgreSQL
 """
 
 import json
@@ -11,7 +12,10 @@ import boto3
 import requests
 from datetime import datetime, timedelta
 
-from ..utils.database import get_db_connection, get_or_create_user, get_user_session, update_user_session
+from ..utils.dynamodb import (
+    get_or_create_user, get_user_session, save_user_session, 
+    check_user_limits, get_user_receipts, log_processing_history
+)
 from ..utils.whatsapp_client import WhatsAppClient
 from ..utils.state_manager import ConversationState, StateManager
 from ..models.message_types import MessageType
@@ -61,7 +65,7 @@ def handle_verification(event: Dict[str, Any]) -> Dict[str, Any]:
     """
     Handle WhatsApp webhook verification
     """
-    query_params = event.get('queryStringParameters', {})
+    query_params = event.get('queryStringParameters', {}) or {}
     verify_token = os.environ.get('WHATSAPP_VERIFY_TOKEN')
     
     mode = query_params.get('hub.mode')
@@ -119,9 +123,8 @@ def process_message(message: Dict[str, Any], metadata: Dict[str, Any]) -> None:
         message_id = message.get('id')
         
         # Get or create user
-        with get_db_connection() as conn:
-            user = get_or_create_user(conn, phone_number)
-            session = get_user_session(conn, user['id'])
+        user = get_or_create_user(phone_number)
+        session = get_user_session(phone_number)
         
         # Handle different message types
         if message_type == 'text':
@@ -141,20 +144,22 @@ def process_message(message: Dict[str, Any], metadata: Dict[str, Any]) -> None:
         logger.error(f"Error processing message: {str(e)}", exc_info=True)
         # Send error message to user
         try:
-            whatsapp_client.send_text_message(
-                phone_number,
-                "Sorry, something went wrong. Please try again later."
-            )
+            phone_number = message.get('from')
+            if phone_number:
+                whatsapp_client.send_text_message(
+                    phone_number,
+                    "Sorry, something went wrong. Please try again later."
+                )
         except:
             pass
 
 
-def handle_text_message(user: Dict[str, Any], session: Optional[Dict[str, Any]], message: Dict[str, Any]) -> None:
+def handle_text_message(user, session: Optional[Dict[str, Any]], message: Dict[str, Any]) -> None:
     """
     Handle text messages based on conversation state
     """
     text = message.get('text', {}).get('body', '').strip().lower()
-    phone_number = user['phone_number']
+    phone_number = user.phone_number if hasattr(user, 'phone_number') else user['phone_number']
     
     # Check for commands
     if text in ['help', 'info', 'commands']:
@@ -174,11 +179,14 @@ def handle_text_message(user: Dict[str, Any], session: Optional[Dict[str, Any]],
         return
     
     # Handle conversation state
-    if session and session['session_state']:
+    if session and session.get('session_state'):
         state_manager.handle_state_transition(user, session, text, whatsapp_client)
     else:
         # No active session, check if it's a first-time user
-        if not user.get('last_active_at'):
+        last_active = user.last_active_at if hasattr(user, 'last_active_at') else user.get('last_active_at')
+        created_at = user.created_at if hasattr(user, 'created_at') else user.get('created_at')
+        
+        if not last_active or last_active == created_at:
             send_welcome_message(phone_number)
         else:
             whatsapp_client.send_text_message(
@@ -187,14 +195,15 @@ def handle_text_message(user: Dict[str, Any], session: Optional[Dict[str, Any]],
             )
 
 
-def handle_image_message(user: Dict[str, Any], session: Optional[Dict[str, Any]], message: Dict[str, Any]) -> None:
+def handle_image_message(user, session: Optional[Dict[str, Any]], message: Dict[str, Any]) -> None:
     """
     Handle image messages (receipt photos)
     """
-    phone_number = user['phone_number']
+    phone_number = user.phone_number if hasattr(user, 'phone_number') else user['phone_number']
     
     # Check usage limits
-    if user['plan_type'] == 'free' and user['receipts_used_this_month'] >= user['monthly_receipt_limit']:
+    limit_reached, used, limit = check_user_limits(phone_number)
+    if limit_reached:
         send_limit_reached_message(phone_number)
         return
     
@@ -207,49 +216,101 @@ def handle_image_message(user: Dict[str, Any], session: Optional[Dict[str, Any]]
     # Invoke document processor Lambda asynchronously
     image_data = message.get('image', {})
     payload = {
-        'user_id': user['id'],
-        'phone_number': phone_number,
+        'user_phone': phone_number,
         'message_id': message.get('id'),
-        'image_id': image_data.get('id'),
+        'media_id': image_data.get('id'),
         'mime_type': image_data.get('mime_type'),
         'caption': image_data.get('caption', '')
     }
     
-    lambda_client.invoke(
-        FunctionName=os.environ.get('DOCUMENT_PROCESSOR_FUNCTION_NAME'),
-        InvocationType='Event',
-        Payload=json.dumps(payload)
-    )
+    # Construct function name dynamically
+    current_function = context.function_name if 'context' in locals() else os.environ.get('AWS_LAMBDA_FUNCTION_NAME', '')
+    if current_function:
+        function_name = current_function.replace('webhookHandler', 'processDocument')
+    else:
+        function_name = f"{os.environ.get('SERVICE_NAME', 'whatsapp-document-bot')}-{os.environ.get('STAGE', 'dev')}-processDocument"
+    
+    try:
+        lambda_client.invoke(
+            FunctionName=function_name,
+            InvocationType='Event',
+            Payload=json.dumps(payload)
+        )
+        logger.info(f"Invoked document processor for user {phone_number}")
+    except Exception as e:
+        logger.error(f"Error invoking document processor: {e}")
+        whatsapp_client.send_text_message(
+            phone_number,
+            "Sorry, there was an error processing your document. Please try again."
+        )
 
 
-def handle_document_message(user: Dict[str, Any], session: Optional[Dict[str, Any]], message: Dict[str, Any]) -> None:
+def handle_document_message(user, session: Optional[Dict[str, Any]], message: Dict[str, Any]) -> None:
     """
     Handle document messages (PDFs)
     """
     document = message.get('document', {})
     mime_type = document.get('mime_type', '')
+    phone_number = user.phone_number if hasattr(user, 'phone_number') else user['phone_number']
     
     if mime_type != 'application/pdf':
         whatsapp_client.send_text_message(
-            user['phone_number'],
+            phone_number,
             "Sorry, I can only process PDF documents and images. Please send a receipt photo or PDF."
         )
         return
     
-    # Process similar to image
-    handle_image_message(user, session, message)
+    # Process similar to image but with document data
+    limit_reached, used, limit = check_user_limits(phone_number)
+    if limit_reached:
+        send_limit_reached_message(phone_number)
+        return
+    
+    whatsapp_client.send_text_message(
+        phone_number,
+        "📄 Got your PDF document! Processing... ⏳"
+    )
+    
+    payload = {
+        'user_phone': phone_number,
+        'message_id': message.get('id'),
+        'media_id': document.get('id'),
+        'mime_type': mime_type,
+        'filename': document.get('filename', 'document.pdf')
+    }
+    
+    # Construct function name dynamically
+    current_function = context.function_name if 'context' in locals() else os.environ.get('AWS_LAMBDA_FUNCTION_NAME', '')
+    if current_function:
+        function_name = current_function.replace('webhookHandler', 'processDocument')
+    else:
+        function_name = f"{os.environ.get('SERVICE_NAME', 'whatsapp-document-bot')}-{os.environ.get('STAGE', 'dev')}-processDocument"
+    
+    try:
+        lambda_client.invoke(
+            FunctionName=function_name,
+            InvocationType='Event',
+            Payload=json.dumps(payload)
+        )
+        logger.info(f"Invoked document processor for PDF from user {phone_number}")
+    except Exception as e:
+        logger.error(f"Error invoking document processor: {e}")
+        whatsapp_client.send_text_message(
+            phone_number,
+            "Sorry, there was an error processing your document. Please try again."
+        )
 
 
 def send_welcome_message(phone_number: str) -> None:
     """
     Send welcome message to first-time users
     """
-    welcome_text = """👋 Welcome to Document tool!
+    welcome_text = """👋 Welcome to Document Bot!
 
-I turn your document or photos into organized Excel reports instantly.
+I turn your receipt photos into organized Excel reports instantly.
 
 Here's how it works:
-📸 Send me a receipt photo or pdf
+📸 Send me a receipt photo or PDF
 ⚡ I'll extract all the details  
 📊 Get Excel reports anytime
 
@@ -289,35 +350,55 @@ def send_help_message(phone_number: str) -> None:
     whatsapp_client.send_text_message(phone_number, help_text)
 
 
-def send_summary(user: Dict[str, Any]) -> None:
+def send_summary(user) -> None:
     """
     Send monthly summary to user
     """
-    # This would query the database for summary data
-    # For now, sending a placeholder
-    whatsapp_client.send_text_message(
-        user['phone_number'],
-        "📈 Generating your monthly summary..."
-    )
+    phone_number = user.phone_number if hasattr(user, 'phone_number') else user['phone_number']
     
-    # TODO: Implement actual summary generation
+    # Get recent receipts for summary
+    receipts, _ = get_user_receipts(phone_number, limit=10)
+    
+    if not receipts:
+        whatsapp_client.send_text_message(
+            phone_number,
+            "📊 No receipts found yet. Send me a receipt photo to get started!"
+        )
+        return
+    
+    total_amount = sum(float(r.get('total_amount', 0)) for r in receipts)
+    receipt_count = len(receipts)
+    
+    summary_text = f"""📊 **YOUR MONTHLY SUMMARY**
+
+📄 **RECEIPTS:** {receipt_count} processed
+💰 **TOTAL:** ${total_amount:.2f}
+📈 **AVERAGE:** ${total_amount/receipt_count:.2f} per receipt
+
+Want a detailed Excel report? Type "report" """
+    
+    whatsapp_client.send_text_message(phone_number, summary_text)
 
 
-def send_usage_info(user: Dict[str, Any]) -> None:
+def send_usage_info(user) -> None:
     """
     Send usage information to user
     """
-    remaining = user['monthly_receipt_limit'] - user['receipts_used_this_month']
+    phone_number = user.phone_number if hasattr(user, 'phone_number') else user['phone_number']
+    
+    # Get current usage
+    limit_reached, used, limit = check_user_limits(phone_number)
+    plan_type = user.plan_type if hasattr(user, 'plan_type') else user.get('plan_type', 'free')
     
     usage_text = f"""📊 **YOUR ACCOUNT STATUS**
 
-🎯 **CURRENT PLAN:** {user['plan_type'].title()}
-📸 **THIS MONTH:** {user['receipts_used_this_month']} of {user['monthly_receipt_limit']} receipts used
+🎯 **CURRENT PLAN:** {plan_type.title()}
+📸 **THIS MONTH:** {used} of {limit} receipts used
 📅 **RESETS:** In {days_until_month_end()} days
 
 Want to upgrade? Type "upgrade" """
     
-    whatsapp_client.send_text_message(user['phone_number'], usage_text)
+    whatsapp_client.send_text_message(phone_number, usage_text)
 
 
 def send_limit_reached_message(phone_number: str) -> None:
@@ -340,10 +421,12 @@ Which would you prefer?
     whatsapp_client.send_text_message(phone_number, limit_text)
 
 
-def initiate_report_generation(user: Dict[str, Any]) -> None:
+def initiate_report_generation(user) -> None:
     """
     Start report generation process
     """
+    phone_number = user.phone_number if hasattr(user, 'phone_number') else user['phone_number']
+    
     report_text = """📊 **GENERATING REPORT...**
 
 📋 Which timeframe?
@@ -352,11 +435,14 @@ def initiate_report_generation(user: Dict[str, Any]) -> None:
 3️⃣ Last 3 months
 4️⃣ Custom range"""
     
-    whatsapp_client.send_text_message(user['phone_number'], report_text)
+    whatsapp_client.send_text_message(phone_number, report_text)
     
     # Update session state
-    with get_db_connection() as conn:
-        update_user_session(conn, user['id'], ConversationState.REPORT_TIMEFRAME_SELECTION.value)
+    save_user_session(
+        phone_number, 
+        ConversationState.REPORT_TIMEFRAME_SELECTION.value,
+        expires_hours=2
+    )
 
 
 def days_until_month_end() -> int:

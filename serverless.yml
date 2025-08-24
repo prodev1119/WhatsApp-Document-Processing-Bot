@@ -8,23 +8,49 @@ provider:
   environment:
     STAGE: ${self:provider.stage}
     REGION: ${self:provider.region}
-    RECEIPTS_TABLE: ${self:service}-receipts-${self:provider.stage}
     USERS_TABLE: ${self:service}-users-${self:provider.stage}
+    RECEIPTS_TABLE: ${self:service}-receipts-${self:provider.stage}
     SESSIONS_TABLE: ${self:service}-sessions-${self:provider.stage}
+    PROCESSING_HISTORY_TABLE: ${self:service}-processing-history-${self:provider.stage}
+    REPORTS_TABLE: ${self:service}-reports-${self:provider.stage}
+    CATEGORIES_TABLE: ${self:service}-categories-${self:provider.stage}
     RECEIPTS_BUCKET: ${self:service}-receipts-${self:provider.stage}
     REPORTS_BUCKET: ${self:service}-reports-${self:provider.stage}
-    DATABASE_URL: ${ssm:/whatsapp-bot/${self:provider.stage}/database-url}
     WHATSAPP_TOKEN: ${ssm:/whatsapp-bot/${self:provider.stage}/whatsapp-token}
     WHATSAPP_VERIFY_TOKEN: ${ssm:/whatsapp-bot/${self:provider.stage}/whatsapp-verify-token}
+    WHATSAPP_PHONE_NUMBER_ID: ${ssm:/whatsapp-bot/${self:provider.stage}/whatsapp-phone-number-id}
     GOOGLE_VISION_API_KEY: ${ssm:/whatsapp-bot/${self:provider.stage}/google-vision-api-key}
     OPENAI_API_KEY: ${ssm:/whatsapp-bot/${self:provider.stage}/openai-api-key}
 
   iamRoleStatements:
     - Effect: Allow
       Action:
+        - dynamodb:Query
+        - dynamodb:Scan
+        - dynamodb:GetItem
+        - dynamodb:PutItem
+        - dynamodb:UpdateItem
+        - dynamodb:DeleteItem
+        - dynamodb:BatchGetItem
+        - dynamodb:BatchWriteItem
+      Resource:
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.USERS_TABLE}
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.RECEIPTS_TABLE}
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.SESSIONS_TABLE}
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.PROCESSING_HISTORY_TABLE}
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.REPORTS_TABLE}
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.CATEGORIES_TABLE}
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.USERS_TABLE}/index/*
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.RECEIPTS_TABLE}/index/*
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.PROCESSING_HISTORY_TABLE}/index/*
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.REPORTS_TABLE}/index/*
+        - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.CATEGORIES_TABLE}/index/*
+    - Effect: Allow
+      Action:
         - s3:GetObject
         - s3:PutObject
         - s3:DeleteObject
+        - s3:GeneratePresignedUrl
       Resource:
         - arn:aws:s3:::${self:provider.environment.RECEIPTS_BUCKET}/*
         - arn:aws:s3:::${self:provider.environment.REPORTS_BUCKET}/*
@@ -34,6 +60,11 @@ provider:
         - ssm:GetParameters
       Resource:
         - arn:aws:ssm:${self:provider.region}:*:parameter/whatsapp-bot/${self:provider.stage}/*
+    - Effect: Allow
+      Action:
+        - lambda:InvokeFunction
+      Resource:
+        - arn:aws:lambda:${self:provider.region}:*:function:${self:service}-${self:provider.stage}-*
     - Effect: Allow
       Action:
         - logs:CreateLogGroup
@@ -58,6 +89,83 @@ functions:
 
   processDocument:
     handler: src/lambdas/document_processor.handler
+    timeout: 300
+    memorySize: 1024
+    reservedConcurrency: 10
+
+  generateReport:
+    handler: src/lambdas/report_generator.handler
+    timeout: 300
+    memorySize: 1024
+    reservedConcurrency: 5
+
+  monthlyReset:
+    handler: src/lambdas/monthly_reset.handler
+    timeout: 60
+    memorySize: 256
+    events:
+      - schedule: cron(0 0 1 * ? *) # First day of every month at midnight UTC
+
+  cleanupHandler:
+    handler: src/lambdas/cleanup_handler.handler
+    timeout: 300
+    memorySize: 512
+    events:
+      - schedule: rate(1 day) # Run daily cleanup
+
+resources:
+  - ${file(infrastructure/dynamodb_tables.yml)}
+  - Resources:
+      ReceiptsBucket:
+        Type: AWS::S3::Bucket
+        Properties:
+          BucketName: ${self:provider.environment.RECEIPTS_BUCKET}
+          PublicAccessBlockConfiguration:
+            BlockPublicAcls: true
+            BlockPublicPolicy: true
+            IgnorePublicAcls: true
+            RestrictPublicBuckets: true
+          LifecycleConfiguration:
+            Rules:
+              - Id: DeleteOldImages
+                Status: Enabled
+                ExpirationInDays: 90
+          CorsConfiguration:
+            CorsRules:
+              - AllowedHeaders: ['*']
+                AllowedMethods: [GET, PUT, POST, DELETE]
+                AllowedOrigins: ['*']
+                MaxAge: 3600
+      
+      ReportsBucket:
+        Type: AWS::S3::Bucket
+        Properties:
+          BucketName: ${self:provider.environment.REPORTS_BUCKET}
+          PublicAccessBlockConfiguration:
+            BlockPublicAcls: true
+            BlockPublicPolicy: true
+            IgnorePublicAcls: true
+            RestrictPublicBuckets: true
+          LifecycleConfiguration:
+            Rules:
+              - Id: DeleteOldReports
+                Status: Enabled
+                ExpirationInDays: 7
+          CorsConfiguration:
+            CorsRules:
+              - AllowedHeaders: ['*']
+                AllowedMethods: [GET]
+                AllowedOrigins: ['*']
+                MaxAge: 3600
+
+plugins:
+  - serverless-python-requirements
+
+custom:
+  pythonRequirements:
+    dockerizePip: true
+    slim: true
+    strip: false
     timeout: 120
     memorySize: 1024
     reservedConcurrency: 10

@@ -1,182 +1,235 @@
 """
 Cleanup Handler Lambda Function
-Removes expired files and cleans up old data
+Removes expired files and cleans up old data from DynamoDB and S3
 """
 
 import os
 import logging
 from datetime import datetime, timedelta
 import boto3
+from botocore.exceptions import ClientError
 
-from ..utils.database import get_db_connection
-from ..utils.s3_utils import list_s3_objects, delete_s3_object, get_object_metadata
+from ..utils.dynamodb import get_user_reports, log_processing_history
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
+# Initialize AWS clients
 s3_client = boto3.client('s3')
+dynamodb = boto3.resource('dynamodb')
 
+# Environment variables
 RECEIPTS_BUCKET = os.environ.get('RECEIPTS_BUCKET')
 REPORTS_BUCKET = os.environ.get('REPORTS_BUCKET')
+REPORTS_TABLE = os.environ.get('REPORTS_TABLE')
 
 
 def handler(event, context):
     """
     Main Lambda handler for cleanup tasks
+    Runs daily to clean up expired data
     """
     try:
-        # Clean up expired reports
-        cleanup_expired_reports()
+        logger.info("Starting cleanup process")
+        
+        cleanup_stats = {
+            'expired_reports': 0,
+            'old_receipts': 0,
+            'orphaned_objects': 0
+        }
+        
+        # Clean up expired reports (TTL should handle this automatically, but let's be thorough)
+        cleanup_stats['expired_reports'] = cleanup_expired_reports()
         
         # Clean up old receipt images (>90 days)
-        cleanup_old_receipts()
-        
-        # Clean up expired sessions
-        cleanup_expired_sessions()
+        cleanup_stats['old_receipts'] = cleanup_old_receipt_images()
         
         # Clean up orphaned S3 objects
-        cleanup_orphaned_s3_objects()
+        cleanup_stats['orphaned_objects'] = cleanup_orphaned_s3_objects()
+        
+        # Log cleanup statistics
+        log_processing_history(
+            receipt_id='system',
+            user_id='system',
+            action='daily_cleanup',
+            details=cleanup_stats
+        )
+        
+        logger.info(f"Cleanup completed: {cleanup_stats}")
         
         return {
             'statusCode': 200,
-            'body': 'Cleanup completed successfully'
+            'body': f'Cleanup completed successfully: {cleanup_stats}'
         }
         
     except Exception as e:
         logger.error(f"Error in cleanup handler: {str(e)}", exc_info=True)
+        
+        # Log the error
+        try:
+            log_processing_history(
+                receipt_id='system',
+                user_id='system',
+                action='cleanup_error',
+                error_message=str(e)
+            )
+        except:
+            pass
+        
         return {
             'statusCode': 500,
             'body': f'Cleanup failed: {str(e)}'
         }
 
 
-def cleanup_expired_reports():
-    """Clean up expired Excel reports from database and S3"""
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # Get expired reports
-        cursor.execute("""
-            SELECT id, file_url 
-            FROM excel_reports 
-            WHERE expires_at < CURRENT_TIMESTAMP
-        """)
-        
-        expired_reports = cursor.fetchall()
-        
-        for report_id, file_url in expired_reports:
-            try:
-                # Extract S3 key from URL
-                if file_url and 's3.amazonaws.com' in file_url:
-                    # Parse presigned URL to get bucket and key
-                    parts = file_url.split('/')
-                    bucket_index = parts.index(REPORTS_BUCKET)
-                    key = '/'.join(parts[bucket_index + 1:]).split('?')[0]
-                    
-                    # Delete from S3
-                    delete_s3_object(REPORTS_BUCKET, key)
-                    logger.info(f"Deleted expired report from S3: {key}")
-                
-                # Delete from database
-                cursor.execute("DELETE FROM excel_reports WHERE id = %s", (report_id,))
-                
-            except Exception as e:
-                logger.error(f"Error deleting report {report_id}: {str(e)}")
-        
-        conn.commit()
-        logger.info(f"Cleaned up {len(expired_reports)} expired reports")
-
-
-def cleanup_old_receipts():
-    """Clean up receipt images older than retention period"""
-    retention_days = 90
-    cutoff_date = datetime.now() - timedelta(days=retention_days)
+def cleanup_expired_reports() -> int:
+    """
+    Clean up expired Excel reports from S3
+    DynamoDB TTL should handle database cleanup automatically
+    """
+    cleanup_count = 0
     
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # Get old receipts
-        cursor.execute("""
-            SELECT id, image_url, original_image_url 
-            FROM receipts 
-            WHERE created_at < %s
-        """, (cutoff_date,))
-        
-        old_receipts = cursor.fetchall()
-        
-        for receipt_id, image_url, original_image_url in old_receipts:
-            try:
-                # Delete compressed image
-                if image_url and image_url.startswith('s3://'):
-                    bucket, key = image_url.replace('s3://', '').split('/', 1)
-                    delete_s3_object(bucket, key)
-                
-                # Delete original image
-                if original_image_url and original_image_url.startswith('s3://'):
-                    bucket, key = original_image_url.replace('s3://', '').split('/', 1)
-                    delete_s3_object(bucket, key)
-                
-                # Update database to remove image URLs
-                cursor.execute("""
-                    UPDATE receipts 
-                    SET image_url = NULL, original_image_url = NULL 
-                    WHERE id = %s
-                """, (receipt_id,))
-                
-            except Exception as e:
-                logger.error(f"Error cleaning receipt {receipt_id}: {str(e)}")
-        
-        conn.commit()
-        logger.info(f"Cleaned up images for {len(old_receipts)} old receipts")
-
-
-def cleanup_expired_sessions():
-    """Clean up expired user sessions"""
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        
-        # Delete expired sessions
-        cursor.execute("""
-            DELETE FROM user_sessions 
-            WHERE expires_at < CURRENT_TIMESTAMP 
-               OR updated_at < CURRENT_TIMESTAMP - INTERVAL '24 hours'
-        """)
-        
-        deleted_count = cursor.rowcount
-        conn.commit()
-        
-        logger.info(f"Cleaned up {deleted_count} expired sessions")
-
-
-def cleanup_orphaned_s3_objects():
-    """Clean up S3 objects that don't have database references"""
     try:
-        # List all objects in receipts bucket
-        receipt_objects = list_s3_objects(RECEIPTS_BUCKET, prefix='receipts/')
+        # List objects in reports bucket
+        paginator = s3_client.get_paginator('list_objects_v2')
         
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
+        for page in paginator.paginate(Bucket=REPORTS_BUCKET, Prefix='reports/'):
+            if 'Contents' not in page:
+                continue
             
-            for obj_key in receipt_objects:
-                s3_url = f"s3://{RECEIPTS_BUCKET}/{obj_key}"
-                
-                # Check if object is referenced in database
-                cursor.execute("""
-                    SELECT COUNT(*) FROM receipts 
-                    WHERE image_url = %s OR original_image_url = %s
-                """, (s3_url, s3_url))
-                
-                count = cursor.fetchone()[0]
-                
-                if count == 0:
-                    # Check object age
-                    metadata = get_object_metadata(RECEIPTS_BUCKET, obj_key)
-                    last_modified = metadata.get('LastModified')
+            for obj in page['Contents']:
+                try:
+                    # Check if object is older than 7 days (our report expiry)
+                    last_modified = obj['LastModified']
+                    age_days = (datetime.now(last_modified.tzinfo) - last_modified).days
                     
-                    if last_modified and (datetime.now(last_modified.tzinfo) - last_modified).days > 7:
-                        # Delete orphaned object older than 7 days
-                        delete_s3_object(RECEIPTS_BUCKET, obj_key)
-                        logger.info(f"Deleted orphaned S3 object: {obj_key}")
+                    if age_days > 7:  # Reports expire after 7 days
+                        # Delete the object
+                        s3_client.delete_object(Bucket=REPORTS_BUCKET, Key=obj['Key'])
+                        cleanup_count += 1
+                        logger.info(f"Deleted expired report: {obj['Key']}")
+                        
+                except Exception as e:
+                    logger.error(f"Error deleting report {obj['Key']}: {e}")
+        
+        logger.info(f"Cleaned up {cleanup_count} expired reports")
+        return cleanup_count
         
     except Exception as e:
-        logger.error(f"Error cleaning orphaned S3 objects: {str(e)}")
+        logger.error(f"Error in cleanup_expired_reports: {e}")
+        return cleanup_count
+
+
+def cleanup_old_receipt_images() -> int:
+    """
+    Clean up receipt images older than 90 days
+    """
+    cleanup_count = 0
+    retention_days = 90
+    
+    try:
+        # List objects in receipts bucket
+        paginator = s3_client.get_paginator('list_objects_v2')
+        cutoff_date = datetime.now() - timedelta(days=retention_days)
+        
+        for page in paginator.paginate(Bucket=RECEIPTS_BUCKET, Prefix='receipts/'):
+            if 'Contents' not in page:
+                continue
+            
+            for obj in page['Contents']:
+                try:
+                    # Check if object is older than retention period
+                    last_modified = obj['LastModified']
+                    
+                    if last_modified.replace(tzinfo=None) < cutoff_date:
+                        # Delete the object
+                        s3_client.delete_object(Bucket=RECEIPTS_BUCKET, Key=obj['Key'])
+                        cleanup_count += 1
+                        logger.info(f"Deleted old receipt image: {obj['Key']}")
+                        
+                except Exception as e:
+                    logger.error(f"Error deleting receipt image {obj['Key']}: {e}")
+        
+        logger.info(f"Cleaned up {cleanup_count} old receipt images")
+        return cleanup_count
+        
+    except Exception as e:
+        logger.error(f"Error in cleanup_old_receipt_images: {e}")
+        return cleanup_count
+
+
+def cleanup_orphaned_s3_objects() -> int:
+    """
+    Clean up S3 objects that might be orphaned
+    This is a safety net for objects that weren't properly cleaned up
+    """
+    cleanup_count = 0
+    
+    try:
+        # Clean up temporary or failed upload objects
+        # Look for objects older than 1 day that might be from failed uploads
+        paginator = s3_client.get_paginator('list_objects_v2')
+        cutoff_date = datetime.now() - timedelta(days=1)
+        
+        for bucket in [RECEIPTS_BUCKET, REPORTS_BUCKET]:
+            if not bucket:
+                continue
+                
+            try:
+                for page in paginator.paginate(Bucket=bucket):
+                    if 'Contents' not in page:
+                        continue
+                    
+                    for obj in page['Contents']:
+                        try:
+                            # Look for objects that might be temporary or failed uploads
+                            key = obj['Key']
+                            last_modified = obj['LastModified']
+                            
+                            # Check for temporary files or incomplete uploads
+                            is_temp = (
+                                key.endswith('.tmp') or
+                                key.endswith('.part') or
+                                'temp/' in key or
+                                'tmp/' in key
+                            )
+                            
+                            if is_temp and last_modified.replace(tzinfo=None) < cutoff_date:
+                                # Delete temporary/orphaned object
+                                s3_client.delete_object(Bucket=bucket, Key=key)
+                                cleanup_count += 1
+                                logger.info(f"Deleted orphaned object: {bucket}/{key}")
+                                
+                        except Exception as e:
+                            logger.error(f"Error checking object {obj['Key']}: {e}")
+                            
+            except ClientError as e:
+                if e.response['Error']['Code'] != 'NoSuchBucket':
+                    logger.error(f"Error accessing bucket {bucket}: {e}")
+        
+        logger.info(f"Cleaned up {cleanup_count} orphaned objects")
+        return cleanup_count
+        
+    except Exception as e:
+        logger.error(f"Error in cleanup_orphaned_s3_objects: {e}")
+        return cleanup_count
+
+
+def cleanup_old_processing_history() -> int:
+    """
+    Clean up old processing history entries (older than 90 days)
+    This helps keep the processing history table manageable
+    """
+    cleanup_count = 0
+    
+    try:
+        # Note: This would require a scan operation which can be expensive
+        # Consider implementing this only if processing history grows too large
+        # For now, we'll rely on DynamoDB TTL if configured
+        
+        logger.info("Processing history cleanup skipped (using TTL)")
+        return cleanup_count
+        
+    except Exception as e:
+        logger.error(f"Error in cleanup_old_processing_history: {e}")
+        return cleanup_count

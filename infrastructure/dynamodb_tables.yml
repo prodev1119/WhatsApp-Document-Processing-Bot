@@ -1,0 +1,238 @@
+# DynamoDB Tables Configuration for WhatsApp Document Processing Bot
+# This replaces PostgreSQL for better cost efficiency and serverless compatibility
+
+Resources:
+  # Users Table
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ${self:service}-users-${self:provider.stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: phone_number
+          AttributeType: S
+        - AttributeName: whatsapp_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: phone_number
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: WhatsAppIdIndex
+          KeySchema:
+            - AttributeName: whatsapp_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Service
+          Value: ${self:service}
+        - Key: Stage
+          Value: ${self:provider.stage}
+
+  # Receipts Table
+  ReceiptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ${self:service}-receipts-${self:provider.stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: receipt_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: receipt_date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: receipt_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserReceiptsIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: UserReceiptsByDateIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: receipt_date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Service
+          Value: ${self:service}
+        - Key: Stage
+          Value: ${self:provider.stage}
+
+  # User Sessions Table for conversation state
+  UserSessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ${self:service}-sessions-${self:provider.stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: expires_at
+          AttributeType: N
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - Key: Service
+          Value: ${self:service}
+        - Key: Stage
+          Value: ${self:provider.stage}
+
+  # Processing History Table for audit trail
+  ProcessingHistoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ${self:service}-processing-history-${self:provider.stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: history_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: receipt_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: history_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserHistoryIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: ReceiptHistoryIndex
+          KeySchema:
+            - AttributeName: receipt_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Service
+          Value: ${self:service}
+        - Key: Stage
+          Value: ${self:provider.stage}
+
+  # Excel Reports Table
+  ExcelReportsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ${self:service}-reports-${self:provider.stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: report_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: expires_at
+          AttributeType: N
+      KeySchema:
+        - AttributeName: report_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserReportsIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - Key: Service
+          Value: ${self:service}
+        - Key: Stage
+          Value: ${self:provider.stage}
+
+  # Categories Table (reference data)
+  CategoriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ${self:service}-categories-${self:provider.stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: category_id
+          AttributeType: S
+        - AttributeName: sort_order
+          AttributeType: N
+      KeySchema:
+        - AttributeName: category_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: SortOrderIndex
+          KeySchema:
+            - AttributeName: sort_order
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Service
+          Value: ${self:service}
+        - Key: Stage
+          Value: ${self:provider.stage}
+
+# Output table names for Lambda functions
+Outputs:
+  UsersTableName:
+    Value: !Ref UsersTable
+    Export:
+      Name: ${self:service}-users-table-${self:provider.stage}
+  
+  ReceiptsTableName:
+    Value: !Ref ReceiptsTable
+    Export:
+      Name: ${self:service}-receipts-table-${self:provider.stage}
+  
+  UserSessionsTableName:
+    Value: !Ref UserSessionsTable
+    Export:
+      Name: ${self:service}-sessions-table-${self:provider.stage}
+  
+  ProcessingHistoryTableName:
+    Value: !Ref ProcessingHistoryTable
+    Export:
+      Name: ${self:service}-processing-history-table-${self:provider.stage}
+  
+  ExcelReportsTableName:
+    Value: !Ref ExcelReportsTable
+    Export:
+      Name: ${self:service}-reports-table-${self:provider.stage}
+  
+  CategoriesTableName:
+    Value: !Ref CategoriesTable
+    Export:
+      Name: ${self:service}-categories-table-${self:provider.stage}
